@@ -1,0 +1,8 @@
+target handoff-check {
+    rule "blood-program"
+    profile "release"
+    entry "handoff.main"
+    inputs ["package.blood", "package.lock", "src/main.blood", test "src/main_tests.blood"]
+    outputs ["build/handoff-check"]
+    needs []
+}

@@ -75,7 +75,7 @@
         {
           default = pkgs.stdenvNoCC.mkDerivation {
             pname = "handoff-check";
-            version = "0.1.0";
+            version = "0.1.1";
             src = self;
             inherit (tools) env;
             nativeBuildInputs = tools.nativeBuildInputs ++ [ pkgs.writableTmpDirAsHomeHook ];
