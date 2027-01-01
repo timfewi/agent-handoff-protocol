@@ -1,0 +1,154 @@
+namespace handoff
+
+@derive(Eq, std.Json)
+pub struct Event {
+    schema_version: i64,
+    seq: i64,
+    event_id: str,
+    task_id: i64,
+    task_revision: i64,
+    sender: str,
+    recipient: str,
+    kind: str,
+    reply: str,
+    summary: str,
+    base_commit: str,
+    candidate_commit: str,
+    refs: Vec<str>,
+}
+
+pub struct Invalid { reason: str }
+
+priv fn invalid(reason: str) -> Invalid { Invalid { reason: reason.clone() } }
+
+priv fn key(value: str) -> bool {
+    if value.is_empty() || value.len() > 128 { return false }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if !(std.text.is_ascii_alnum(c) || c == '-' || c == '.' || c == ':' || c == '_') { return false }
+    }
+    true
+}
+
+priv fn commit(value: str) -> bool {
+    if value.len() != 40 && value.len() != 64 { return false }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if !std.text.is_ascii_digit(c) && !(c >= 'a' && c <= 'f') { return false }
+    }
+    true
+}
+
+pub fn parse(line: str) -> Event fails { Invalid } {
+    let doc = std.json.Doc.parse_with(line, std.json.ParseOptions { surrogates: .Reject }) catch {
+        std.json.Bad { .. } => fail invalid("invalid JSON"),
+    }
+    let root = doc.root()
+    if !root.is_object() { fail invalid("expected an event object") }
+    let fields = root.fields()
+    let names: Set<str> = Set.new()
+    while fields.next(root) is .Some(field) {
+        if !names.insert(field.key_str()) { fail invalid("duplicate field") }
+    }
+    if names.len() != 13 { fail invalid("unexpected field count") }
+    let event = doc.decode<Event>() catch {
+        std.json.Bad { .. } => fail invalid("missing or mistyped field"),
+    }
+    if event.schema_version != 1 { fail invalid("unsupported schema version") }
+    if event.seq < 1 || event.task_id < 1 || event.task_revision < 0 { fail invalid("invalid sequence, task or revision") }
+    if !key(event.event_id) || !key(event.sender) || !key(event.recipient) || event.sender == event.recipient {
+        fail invalid("invalid event ID or participants")
+    }
+    let kind = event.kind
+    if !(kind is "request" | "answer" | "progress" | "blocked" | "review" | "result" | "cancel" | "handoff" | "accept") {
+        fail invalid("unknown event kind")
+    }
+    if kind is "answer" | "accept" {
+        if !key(event.reply) || event.reply == event.event_id { fail invalid("invalid reply ID") }
+    } else if !event.reply.is_empty() { fail invalid("unexpected reply ID") }
+    if kind == "accept" {
+        if !event.summary.is_empty() || !event.refs.is_empty() { fail invalid("unexpected acceptance data") }
+    } else if event.summary.trim().is_empty() || event.summary.len() > 2048 {
+        fail invalid("missing or oversized summary")
+    }
+    if event.refs.len() > 16 { fail invalid("too many references") }
+    for ref in event.refs {
+        if ref.trim().is_empty() || ref.len() > 512 { fail invalid("empty or oversized reference") }
+    }
+    let transfer = kind is "handoff" | "accept"
+    if transfer && event.task_revision == 0 { fail invalid("missing transfer revision") }
+    if (transfer || !event.base_commit.is_empty()) && !commit(event.base_commit) { fail invalid("invalid base commit") }
+    if (transfer || kind == "review" || !event.candidate_commit.is_empty()) && !commit(event.candidate_commit) {
+        fail invalid("invalid candidate commit")
+    }
+    event
+}
+
+priv fn check_reply(event: Event, previous: Event) fails { Invalid } {
+    if event.kind == "accept" {
+        if previous.kind != "handoff" || event.task_revision - 1 != previous.task_revision {
+            fail invalid("expected an offer at the preceding revision")
+        }
+    } else if !(previous.kind is "request" | "review") { fail invalid("expected a request or review") }
+    if event.task_id != previous.task_id || event.sender != previous.recipient || event.recipient != previous.sender
+        || event.base_commit != previous.base_commit || event.candidate_commit != previous.candidate_commit {
+        fail invalid("reply changed task, participants or commits")
+    }
+}
+
+pub struct Trace {
+    cursor: i64 = 0,
+    events: Map<str, Event> = Map.new(),
+    revisions: Map<i64, i64> = Map.new(),
+}
+
+pub fn observe(mut trace: Trace, line: str) -> bool fails { Invalid } {
+    let event = parse(line)?
+    if trace.events.lookup(event.event_id) is .Some(prior) {
+        if prior != event { fail invalid("conflicting event ID") }
+        return false
+    }
+    if event.seq <= trace.cursor { fail invalid("sequence did not increase") }
+    let revision = trace.revisions.lookup(event.task_id) ?? 0
+    if event.task_revision < revision || (event.task_revision == revision && (event.kind is "handoff" | "accept")) {
+        fail invalid("stale task revision")
+    }
+    if !event.reply.is_empty() {
+        let .Some(parent) = trace.events.lookup(event.reply) else { fail invalid("unknown reply target") }
+        check_reply(event, parent)?
+    }
+    trace.cursor = event.seq
+    trace.revisions.insert(event.task_id, event.task_revision)
+    trace.events.insert(event.event_id.clone(), move event)
+    true
+}
+
+priv fn validate() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let input = std.sys.Stdio.read_all_bytes(16777216)?.to_str()?
+    let trace = Trace {}
+    let number: u64 = 0
+    for line in input.lines() {
+        number += 1
+        let _ = observe(mut trace, line) catch {
+            Invalid { reason } => {
+                std.sys.Stdio.eprintln("line $number: $reason")
+                return 1
+            },
+        }
+    }
+    if trace.events.len() == 0 {
+        std.sys.Stdio.eprintln("empty trace")
+        return 1
+    }
+    std.sys.Stdio.write_out("valid trace (${trace.events.len()} distinct events)\n")?
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        validate() catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("I/O error or input larger than 16 MiB"); 2 },
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("invalid UTF-8"); 1 },
+        }
+    }
+}

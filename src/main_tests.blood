@@ -1,0 +1,138 @@
+namespace handoff
+
+priv fn sample(kind: str) -> Event {
+    Event {
+        schema_version: 1, seq: 10, event_id: "one", task_id: 7, task_revision: 2,
+        sender: "writer", recipient: "reviewer", kind: kind.clone(), reply: "",
+        summary: "Check the parser", base_commit: "a".repeat(40),
+        candidate_commit: "b".repeat(64), refs: ["target:parser"],
+    }
+}
+
+priv fn response(kind: str) -> Event {
+    let event = sample(kind)
+    event.sender = "reviewer"
+    event.recipient = "writer"
+    event.seq = 13
+    event.event_id = "two"
+    event.reply = "one"
+    if kind == "accept" {
+        event.task_revision = 3
+        event.summary = ""
+        event.refs = []
+    }
+    event
+}
+
+priv fn rejects(line: str) -> bool {
+    let _ = parse(line) catch { Invalid { .. } => return true }
+    false
+}
+
+priv fn refused(mut trace: Trace, event: Event) -> bool {
+    let _ = observe(mut trace, std.json.encode(event)) catch { Invalid { .. } => return true }
+    false
+}
+
+test "all notices round trip, including unclaimed tasks" {
+    for kind in ["request", "review", "progress", "blocked", "cancel", "result"] {
+        let event = sample(kind)
+        event.task_revision = 0
+        event.base_commit = ""
+        assert parse(std.json.encode(event))? == event
+        event.candidate_commit = ""
+        assert rejects(std.json.encode(event)) == (kind == "review")
+    }
+}
+
+test "closed object, unique decoded keys and strict numbers" {
+    let line = std.json.encode(sample("progress"))
+    for bad in ["[]", "{}", "{", line.replace("\"seq\":10,", ""), line.replace("\"seq\"", "\"other\""),
+        line.replace("\"seq\":10", "\"seq\":10,\"s\\u0065q\":10"), line.replace("{", "{\"extra\":1,"),
+        line.replace(":10,", ":10.0,"), line.replace(":10,", ":1e1,"),
+        line.replace(":10,", ":\"10\","), line.replace(":10,", ":1.5,"), line.replace(":10,", ":0,"),
+        line.replace(":10,", ":9223372036854775808,"), line.replace("schema_version\":1", "schema_version\":2"),
+        line.replace("writer", "reviewer"), line.replace("one", "bad id"), line.replace("progress", "other"),
+        line.replace("writer", "\\ud800")] {
+        assert rejects(bad)
+    }
+}
+
+test "enforce byte budgets on decoded text, references and IDs" {
+    let event = sample("request")
+    event.summary = "á".repeat(1024)
+    event.refs = ["x".repeat(512)]
+    event.event_id = "a".repeat(128)
+    assert !rejects(std.json.encode(event))
+    event.summary = "á".repeat(1025)
+    assert rejects(std.json.encode(event))
+    event.summary = "  \t"
+    assert rejects(std.json.encode(event))
+    event.summary = "Check"
+    event.refs = [" "]
+    assert rejects(std.json.encode(event))
+    event.refs = ["x".repeat(513)]
+    assert rejects(std.json.encode(event))
+    event.refs = []
+    for _ in 0..17 { event.refs.push("ref") }
+    assert rejects(std.json.encode(event))
+    event.refs = []
+    event.event_id = "a".repeat(129)
+    assert rejects(std.json.encode(event))
+}
+
+test "answers resolve only requests and reviews and preserve context" {
+    for kind in ["request", "review", "progress"] {
+        let trace = Trace {}
+        let answer = response("answer")
+        assert refused(mut trace, answer)
+        assert observe(mut trace, std.json.encode(sample(kind)))?
+        answer.recipient = "other"
+        assert refused(mut trace, answer)
+        answer.recipient = "writer"
+        answer.task_id = 8
+        assert refused(mut trace, answer)
+        answer.task_id = 7
+        assert refused(mut trace, answer) == (kind == "progress")
+    }
+}
+
+test "offers and acceptance fence stale work and tolerate exact redelivery" {
+    let trace = Trace {}
+    let offer = sample("handoff")
+    let accept = response("accept")
+    offer.base_commit = "bad"
+    assert refused(mut trace, offer)
+    offer.base_commit = "a".repeat(40)
+    assert observe(mut trace, std.json.encode(offer))?
+    accept.task_revision = 4
+    assert refused(mut trace, accept)
+    accept.task_revision = 3
+    accept.candidate_commit = "c".repeat(40)
+    assert refused(mut trace, accept)
+    accept.candidate_commit = offer.candidate_commit.clone()
+    accept.summary = "extra"
+    assert refused(mut trace, accept)
+    accept.summary = ""
+    assert observe(mut trace, std.json.encode(accept))?
+    assert !observe(mut trace, std.json.encode(offer))?
+    assert trace.cursor == 13
+    offer.summary = "changed"
+    assert refused(mut trace, offer)
+    accept.seq = 14
+    accept.event_id = "again"
+    assert refused(mut trace, accept)
+}
+
+test "ordinary messages cannot rewind sequence or task revision" {
+    let trace = Trace {}
+    let event = sample("progress")
+    assert observe(mut trace, std.json.encode(event))?
+    event.event_id = "two"
+    assert refused(mut trace, event)
+    event.seq = 11
+    event.task_revision = 1
+    assert refused(mut trace, event)
+    event.task_id = 8
+    assert observe(mut trace, std.json.encode(event))?
+}
