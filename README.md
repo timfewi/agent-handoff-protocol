@@ -22,6 +22,10 @@ build/handoff-check < trace.jsonl
 Use `make` for the binary alone. Optionally install it and the schema with
 `make install PREFIX="$HOME/.local"`. Packagers can set `DESTDIR`.
 
+With [Sangulum Build](https://github.com/timfewi/sangulum.build) installed,
+run `sangulum verify handoff-check` to build the release binary and run the
+Blood tests in isolation. Use `make check` for the CLI examples as well.
+
 With Nix and flakes enabled, the lock file pins the Linux environment
 for x86-64 and AArch64. The flake also checks the schema against every
 event in the example.
